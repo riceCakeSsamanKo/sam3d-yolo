@@ -2,6 +2,7 @@
 from typing import Optional, Union
 
 import cv2
+import os
 
 import numpy as np
 import torch
@@ -27,22 +28,26 @@ class SAM3DBodyEstimator:
         human_detector=None,
         human_segmentor=None,
         fov_estimator=None,
+        verbose: Optional[bool] = None,
     ):
         self.device = sam_3d_body_model.device
         self.model, self.cfg = sam_3d_body_model, model_cfg
         self.detector = human_detector
         self.sam = human_segmentor
         self.fov_estimator = fov_estimator
+        if verbose is None:
+            verbose = os.getenv("SAM3D_VERBOSE", "0") == "1"
+        self.verbose = verbose
         self.thresh_wrist_angle = 1.4
 
         # For mesh visualization
         self.faces = self.model.head_pose.faces.cpu().numpy()
 
-        if self.detector is None:
+        if self.verbose and self.detector is None:
             print("No human detector is used...")
-        if self.sam is None:
+        if self.verbose and self.sam is None:
             print("Mask-condition inference is not supported...")
-        if self.fov_estimator is None:
+        if self.verbose and self.fov_estimator is None:
             print("No FOV estimator... Using the default FOV!")
 
         self.transform = Compose(
@@ -72,6 +77,7 @@ class SAM3DBodyEstimator:
         nms_thr: float = 0.3,
         use_mask: bool = False,
         inference_type: str = "full",
+        output_mode: str = "full",
     ):
         """
         Perform model prediction in top-down format: assuming input is a full image.
@@ -87,7 +93,13 @@ class SAM3DBodyEstimator:
                 - full: full-body inference with both body and hand decoders
                 - body: inference with body decoder only (still full-body output)
                 - hand: inference with hand decoder only (only hand output)
+            output_mode:
+                - full: materialize the full per-person output dict
+                - keypoints: only export bbox and 2D keypoints for lightweight evaluation
         """
+
+        if output_mode not in {"full", "keypoints"}:
+            raise ValueError(f"Invalid output_mode: {output_mode}")
 
         # clear all cached results
         self.batch = None
@@ -100,7 +112,8 @@ class SAM3DBodyEstimator:
             img = load_image(img, backend="cv2", image_format="bgr")
             image_format = "bgr"
         else:
-            print("####### Please make sure the input image is in RGB format")
+            if self.verbose:
+                print("####### Please make sure the input image is in RGB format")
             image_format = "rgb"
         height, width = img.shape[:2]
 
@@ -111,7 +124,8 @@ class SAM3DBodyEstimator:
             if image_format == "rgb":
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                 image_format = "bgr"
-            print("Running object detector...")
+            if self.verbose:
+                print("Running object detector...")
             boxes = self.detector.run_human_detection(
                 img,
                 det_cat_id=det_cat_id,
@@ -119,7 +133,8 @@ class SAM3DBodyEstimator:
                 nms_thr=nms_thr,
                 default_to_full_image=False,
             )
-            print("Found boxes:", boxes)
+            if self.verbose:
+                print("Found boxes:", boxes)
             self.is_crop = True
         else:
             boxes = np.array([0, 0, width, height]).reshape(1, 4)
@@ -137,7 +152,8 @@ class SAM3DBodyEstimator:
         masks_score = None
         if masks is not None:
             # Use provided masks - ensure they match the number of detected boxes
-            print(f"Using provided masks: {masks.shape}")
+            if self.verbose:
+                print(f"Using provided masks: {masks.shape}")
             assert (
                 bboxes is not None
             ), "Mask-conditioned inference requires bboxes input!"
@@ -147,7 +163,8 @@ class SAM3DBodyEstimator:
             )  # Set high confidence for provided masks
             use_mask = True
         elif use_mask and self.sam is not None:
-            print("Running SAM to get mask from bbox...")
+            if self.verbose:
+                print("Running SAM to get mask from bbox...")
             # Generate masks using SAM2
             masks, masks_score = self.sam.run_sam(img, boxes)
         else:
@@ -163,11 +180,13 @@ class SAM3DBodyEstimator:
         # Handle camera intrinsics
         # - either provided externally or generated via default FOV estimator
         if cam_int is not None:
-            print("Using provided camera intrinsics...")
+            if self.verbose:
+                print("Using provided camera intrinsics...")
             cam_int = cam_int.to(batch["img"])
             batch["cam_int"] = cam_int.clone()
         elif self.fov_estimator is not None:
-            print("Running FOV estimator ...")
+            if self.verbose:
+                print("Running FOV estimator ...")
             input_image = batch["img_ori"][0].data
             cam_int = self.fov_estimator.get_cam_intrinsics(input_image).to(
                 batch["img"]
@@ -189,6 +208,28 @@ class SAM3DBodyEstimator:
             pose_output = outputs
 
         out = pose_output["mhr"]
+
+        if output_mode == "keypoints":
+            keypoints_2d = out["pred_keypoints_2d"].detach().cpu().numpy()
+            keypoints_3d = out["pred_keypoints_3d"].detach().cpu().numpy()
+            keypoints_2d_depth = out["pred_keypoints_2d_depth"].detach().cpu().numpy()
+            pred_cam_t = out["pred_cam_t"].detach().cpu().numpy()
+            focal_length = out["focal_length"].detach().cpu().numpy()
+            bboxes_np = batch["bbox"][0].detach().cpu().numpy()
+            all_out = []
+            for idx in range(batch["img"].shape[1]):
+                all_out.append(
+                    {
+                        "bbox": bboxes_np[idx],
+                        "pred_keypoints_2d": keypoints_2d[idx],
+                        "pred_keypoints_3d": keypoints_3d[idx],
+                        "pred_keypoints_2d_depth": keypoints_2d_depth[idx],
+                        "pred_cam_t": pred_cam_t[idx],
+                        "focal_length": focal_length[idx],
+                    }
+                )
+            return all_out
+
         out = recursive_to(out, "cpu")
         out = recursive_to(out, "numpy")
         all_out = []
@@ -199,6 +240,7 @@ class SAM3DBodyEstimator:
                     "focal_length": out["focal_length"][idx],
                     "pred_keypoints_3d": out["pred_keypoints_3d"][idx],
                     "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
+                    "pred_keypoints_2d_depth": out["pred_keypoints_2d_depth"][idx],
                     "pred_vertices": out["pred_vertices"][idx],
                     "pred_cam_t": out["pred_cam_t"][idx],
                     "pred_pose_raw": out["pred_pose_raw"][idx],

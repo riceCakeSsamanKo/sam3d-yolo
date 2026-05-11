@@ -93,6 +93,7 @@ dmypy.json
 /checkpoints/
 
 # Project-specific: Data files
+datasets/
 *.npy
 *.npz
 
@@ -110,6 +111,7 @@ lightning_logs/
 results/
 sandbox/
 debug/
+demo_outputs*/
 
 # Project-specific: Local tools
 .sl/
@@ -119,3 +121,5 @@ debug/
 **/.dist_test
 sandbox*
 *.sh
+
+demo_images/

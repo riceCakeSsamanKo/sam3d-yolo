@@ -4,11 +4,15 @@ import os
 import time
 from typing import Any, List
 
-import braceexpand
 import cv2
 import numpy as np
 
 from PIL import Image
+
+try:
+    import braceexpand  # type: ignore
+except Exception:
+    braceexpand = None
 
 
 def expand(s):
@@ -18,7 +22,11 @@ def expand(s):
 def expand_urls(urls: str | List[str]):
     if isinstance(urls, str):
         urls = [urls]
-    urls = [u for url in urls for u in braceexpand.braceexpand(expand(url))]
+    if braceexpand is None:
+        # Fallback: no brace expansion, just return expanded paths.
+        urls = [expand(url) for url in urls]
+    else:
+        urls = [u for url in urls for u in braceexpand.braceexpand(expand(url))]
     return urls
 
 
